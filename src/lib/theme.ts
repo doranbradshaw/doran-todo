@@ -7,7 +7,7 @@
  * (Anyone who has already tapped the toggle keeps their own choice until
  * they tap it again.)
  */
-export const THEMES = ["orange", "green"] as const;
+export const THEMES = ["orange", "green", "turquoise", "pink"] as const;
 export type Theme = (typeof THEMES)[number];
 
 export const DEFAULT_THEME: Theme = "green";
@@ -17,10 +17,12 @@ export const THEME_KEY = "doran-task-board-theme";
 export const THEME_LABEL: Record<Theme, string> = {
   orange: "Orange",
   green: "Green",
+  turquoise: "Turquoise",
+  pink: "Neon pink",
 };
 
 function isTheme(value: unknown): value is Theme {
-  return value === "orange" || value === "green";
+  return typeof value === "string" && (THEMES as readonly string[]).includes(value);
 }
 
 export function loadTheme(): Theme {
@@ -46,6 +48,8 @@ export function applyTheme(theme: Theme) {
   document.documentElement.dataset.theme = theme;
 }
 
+/** Tap the palette button to move to the next colour in the list. */
 export function nextTheme(theme: Theme): Theme {
-  return theme === "orange" ? "green" : "orange";
+  const index = THEMES.indexOf(theme);
+  return THEMES[(index + 1) % THEMES.length];
 }

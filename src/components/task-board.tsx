@@ -1,22 +1,34 @@
 import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { Check, Cloud, CloudOff, KeyRound, Mic, MoreHorizontal, Palette, Plus, RefreshCw, X } from "lucide-react";
 import { InstallPrompt } from "@/components/install-prompt";
+import { ListSheet, type ListDraft } from "@/components/list-sheet";
 import { type SyncState, loadKey, saveKey, syncOnce } from "@/lib/sync";
 import { useSpeech } from "@/lib/use-speech";
 import { type Theme, THEME_LABEL, applyTheme, loadTheme, nextTheme, saveTheme } from "@/lib/theme";
 import {
+  DEFAULT_LISTS,
+  LIST_NAME_MAX,
+  LISTS_KEY,
+  MAX_LISTS,
   PRIORITIES,
+  PROTECTED_LIST_IDS,
   SEED,
   STORAGE_KEY,
   type ListId,
   type Priority,
   type Task,
+  type TaskList,
+  codeFor,
   formatAdded,
   formatStatus,
   handoffText,
+  listById,
+  liveLists,
+  mergeLists,
   mergeTasks,
   nextSeq,
   openCount,
+  parseLists,
   parseTasks,
   priorityLabel,
   sortTasks,
@@ -70,6 +82,31 @@ function saveTasks(tasks: Task[]) {
   }
 }
 
+/** The lists on this device, always including the two protected defaults. */
+function loadLists(): TaskList[] {
+  if (typeof window === "undefined") return DEFAULT_LISTS;
+  let lists: TaskList[] = [];
+  try {
+    const raw = window.localStorage.getItem(LISTS_KEY);
+    lists = (raw && parseLists(raw)) || [];
+  } catch {
+    /* storage blocked — fall back to the defaults */
+  }
+  if (lists.length === 0) return DEFAULT_LISTS;
+  for (const fallback of DEFAULT_LISTS) {
+    if (!lists.some((list) => list.id === fallback.id)) lists = [...lists, fallback];
+  }
+  return lists;
+}
+
+function saveLists(lists: TaskList[]) {
+  try {
+    window.localStorage.setItem(LISTS_KEY, JSON.stringify(lists));
+  } catch {
+    /* ignore */
+  }
+}
+
 const nowIso = () => new Date().toISOString();
 
 /** "call the supplier" + "about fittings" → "Call the supplier about fittings" */
@@ -81,9 +118,11 @@ function joinSpeech(base: string, spoken: string): string {
 
 export function TaskBoard() {
   const [tasks, setTasks] = useState<Task[]>(SEED);
+  const [lists, setLists] = useState<TaskList[]>(DEFAULT_LISTS);
   const [ready, setReady] = useState(false);
   const [active, setActive] = useState<ListId>("business");
   const [draft, setDraft] = useState<Draft | null>(null);
+  const [listDraft, setListDraft] = useState<ListDraft | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [now, setNow] = useState<Date | null>(null);
@@ -94,12 +133,13 @@ export function TaskBoard() {
   const [sync, setSync] = useState<SyncState>("idle");
   const [theme, setTheme] = useState<Theme>(loadTheme);
   const menuRef = useRef<HTMLDivElement>(null);
-  const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
 
   // Latest values for the sync routine, which runs from timers and events.
   const tasksRef = useRef(tasks);
   tasksRef.current = tasks;
+  const listsRef = useRef(lists);
+  listsRef.current = lists;
   const keyRef = useRef(key);
   keyRef.current = key;
   const inFlight = useRef(false);
@@ -116,10 +156,14 @@ export function TaskBoard() {
     }
     inFlight.current = true;
     setSync("syncing");
-    const result = await syncOnce(tasksRef.current, keyRef.current);
+    const result = await syncOnce(
+      { tasks: tasksRef.current, lists: listsRef.current },
+      keyRef.current,
+    );
     inFlight.current = false;
     if (result.ok) {
-      setTasks((current) => mergeTasks(current, result.tasks));
+      setTasks((current) => mergeTasks(current, result.board.tasks));
+      setLists((current) => mergeLists(current, result.board.lists));
       setSync("synced");
     } else {
       setSync(result.state);
@@ -149,6 +193,7 @@ export function TaskBoard() {
 
   useEffect(() => {
     setTasks(loadTasks());
+    setLists(loadLists());
     setReady(true);
     setNow(new Date());
     setCanShare(typeof navigator.share === "function");
@@ -176,6 +221,7 @@ export function TaskBoard() {
       if (document.visibilityState !== "visible") return;
       setNow(new Date());
       setTasks((current) => mergeTasks(current, loadTasks()));
+      setLists((current) => mergeLists(current, loadLists()));
       void runSync();
     };
     document.addEventListener("visibilitychange", onVisible);
@@ -198,9 +244,10 @@ export function TaskBoard() {
   useEffect(() => {
     if (!ready) return;
     saveTasks(tasks);
+    saveLists(lists);
     const timer = window.setTimeout(() => void runSync(), 800);
     return () => window.clearTimeout(timer);
-  }, [tasks, ready, runSync]);
+  }, [tasks, lists, ready, runSync]);
 
   useEffect(() => {
     if (!toast) return;
@@ -224,17 +271,13 @@ export function TaskBoard() {
     };
   }, [menuOpen]);
 
-  useEffect(() => {
-    const dialog = dialogRef.current;
-    if (!dialog) return;
-    if (draft && !dialog.open) dialog.showModal();
-    if (!draft && dialog.open) dialog.close();
-  }, [draft]);
-
-  const businessOpen = openCount(tasks, "business");
-  const personalOpen = openCount(tasks, "personal");
+  // The list being viewed. If it was deleted, fall back to Business.
+  const allLists = liveLists(lists);
+  const current = listById(lists, active) ?? allLists[0];
+  const businessName = listById(lists, "business")?.name ?? "Business";
+  const personalName = listById(lists, "personal")?.name ?? "Personal";
   const urgentOpen = urgentCount(tasks);
-  const visible = sortTasks(tasks.filter((task) => task.list === active));
+  const visible = sortTasks(tasks.filter((task) => task.list === current.id));
   const stamp = now ? formatStatus(now) : "TODAY";
   const syncView = SYNC_VIEW[sync];
   // Sync is the one thing hidden in the menu that can still need the user,
@@ -251,7 +294,7 @@ export function TaskBoard() {
 
   function openCreate() {
     setMenuOpen(false);
-    setDraft({ mode: "create", title: "", list: active, priority: 3, urgent: false });
+    setDraft({ mode: "create", title: "", list: current.id, priority: 3, urgent: false });
   }
 
   function openEdit(task: Task) {
@@ -316,6 +359,67 @@ export function TaskBoard() {
     setDraft(null);
   }
 
+  function openNewList() {
+    setMenuOpen(false);
+    if (allLists.length >= MAX_LISTS) {
+      setToast(`You can have up to ${MAX_LISTS} lists`);
+      return;
+    }
+    setListDraft({ mode: "create", name: "", confirmDelete: false, taskCount: 0, deletable: false });
+  }
+
+  function openEditList() {
+    setMenuOpen(false);
+    setListDraft({
+      mode: "edit",
+      id: current.id,
+      name: current.name,
+      confirmDelete: false,
+      taskCount: tasks.filter((task) => task.list === current.id && !task.deleted).length,
+      deletable: !PROTECTED_LIST_IDS.has(current.id),
+    });
+  }
+
+  function saveListDraft() {
+    if (!listDraft) return;
+    const name = listDraft.name.trim().slice(0, LIST_NAME_MAX);
+    if (!name) return;
+    if (listDraft.mode === "create") {
+      const list: TaskList = {
+        id: crypto.randomUUID(),
+        code: codeFor(name, allLists.map((item) => item.code)),
+        name,
+        updatedAt: nowIso(),
+      };
+      setLists((current) => [...current, list]);
+      setActive(list.id);
+    } else {
+      setLists((current) =>
+        current.map((list) =>
+          list.id === listDraft.id ? { ...list, name, updatedAt: nowIso() } : list,
+        ),
+      );
+    }
+    setListDraft(null);
+  }
+
+  function deleteListDraft() {
+    if (!listDraft?.id || !listDraft.deletable) return;
+    const id = listDraft.id;
+    // Tombstone the list and its tasks so the delete reaches every device.
+    setLists((current) =>
+      current.map((list) => (list.id === id ? { ...list, deleted: true, updatedAt: nowIso() } : list)),
+    );
+    setTasks((current) =>
+      current.map((task) =>
+        task.list === id && !task.deleted ? { ...task, deleted: true, updatedAt: nowIso() } : task,
+      ),
+    );
+    setActive("business");
+    setListDraft(null);
+    setToast("List deleted");
+  }
+
   function switchTheme() {
     const next = nextTheme(theme);
     setTheme(next);
@@ -334,7 +438,7 @@ export function TaskBoard() {
   }
 
   function briefing() {
-    return handoffText(tasks, now ?? new Date());
+    return handoffText(tasks, lists, now ?? new Date());
   }
 
   function downloadBoard() {
@@ -343,33 +447,12 @@ export function TaskBoard() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = "doran-task-board.txt";
+    link.download = "doran-to-do-lists.txt";
     document.body.appendChild(link);
     link.click();
     link.remove();
     URL.revokeObjectURL(url);
     setToast("Board downloaded");
-  }
-
-  async function copyBoard() {
-    setMenuOpen(false);
-    const text = briefing();
-    try {
-      await navigator.clipboard.writeText(text);
-      setToast("Copied for Tammy");
-      return;
-    } catch {
-      const area = document.createElement("textarea");
-      area.value = text;
-      area.setAttribute("readonly", "");
-      area.style.position = "fixed";
-      area.style.left = "-9999px";
-      document.body.appendChild(area);
-      area.select();
-      const copied = document.execCommand("copy");
-      area.remove();
-      setToast(copied ? "Copied for Tammy" : "Couldn't copy — use download");
-    }
   }
 
   async function shareBoard() {
@@ -379,7 +462,7 @@ export function TaskBoard() {
       await navigator.share({ title: "Doran's To-Do Lists", text });
     } catch (error) {
       if (error instanceof DOMException && error.name === "AbortError") return;
-      await copyBoard();
+      setToast("Couldn't share — try Download board");
     }
   }
 
@@ -454,10 +537,10 @@ export function TaskBoard() {
                 <button
                   type="button"
                   role="menuitem"
-                  className="block w-full rounded-xl px-3 py-3 text-left text-sm font-semibold"
-                  onClick={copyBoard}
+                  className="block w-full truncate rounded-xl px-3 py-3 text-left text-sm font-semibold"
+                  onClick={openEditList}
                 >
-                  Copy for Tammy
+                  Edit “{current.name}” list…
                 </button>
                 {canShare && (
                   <button
@@ -530,43 +613,53 @@ export function TaskBoard() {
 
         <InstallPrompt />
 
-        <p className="kicker mt-8">Doran Bradshaw · Task Board</p>
-        <h1 className="display mt-4">
+        <h1 className="display mt-8">
           GET IT <span className="text-accent">DONE.</span>
         </h1>
         <p className="mt-4 max-w-sm text-base leading-relaxed text-muted">
-          Urgent jumps the line. Everything else runs oldest first, so nothing drags.
+          Urgent first, then priority, then oldest, so nothing drags.
         </p>
 
         <section className="mt-6 grid grid-cols-3 gap-2" aria-label="Open counts">
-          <Stat value={businessOpen} label="Business" />
-          <Stat value={personalOpen} label="Personal" />
+          <Stat value={openCount(tasks, "business")} label={businessName} />
+          <Stat value={openCount(tasks, "personal")} label={personalName} />
           <Stat value={urgentOpen} label="Urgent" highlight={urgentOpen > 0} />
         </section>
 
         <div className="mt-5 h-px bg-line" />
 
-        <div className="mt-4 grid grid-cols-2 gap-2" role="tablist" aria-label="Lists">
-          <ListTab
-            list="business"
-            count={businessOpen}
-            selected={active === "business"}
-            onSelect={setActive}
-          />
-          <ListTab
-            list="personal"
-            count={personalOpen}
-            selected={active === "personal"}
-            onSelect={setActive}
-          />
+        <div className="mt-4 flex items-center gap-2">
+          <div
+            role="tablist"
+            aria-label="Lists"
+            className="flex min-w-0 flex-1 gap-2 overflow-x-auto pb-1 [scrollbar-width:none]"
+          >
+            {allLists.map((list) => (
+              <ListTab
+                key={list.id}
+                name={list.name}
+                count={openCount(tasks, list.id)}
+                selected={list.id === current.id}
+                onSelect={() => setActive(list.id)}
+              />
+            ))}
+          </div>
+          <button
+            type="button"
+            className="grid size-12 shrink-0 place-items-center rounded-full border border-ring text-accent"
+            aria-label="New list"
+            onClick={openNewList}
+          >
+            <Plus className="size-5" strokeWidth={2.5} />
+          </button>
         </div>
 
         <ul className="mt-5 flex flex-col gap-2">
           {visible.length === 0 && (
             <li className="rounded-3xl border border-dashed border-line px-5 py-10 text-center">
-              <p className="text-lg font-semibold">Nothing on {active} yet.</p>
+              <p className="text-lg font-semibold">Nothing in {current.name} yet.</p>
               <p className="mt-2 text-sm leading-relaxed text-muted">
-                Hit the plus button and choose {active === "business" ? "Business" : "Personal"}.
+                Hit the plus button and choose {current.name}.
               </p>
             </li>
           )}
@@ -575,6 +668,7 @@ export function TaskBoard() {
               key={task.id}
               task={task}
               index={index + 1}
+              code={taskCode(task, listById(lists, task.list)?.code ?? "?")}
               onToggle={() => toggleDone(task.id)}
               onEdit={() => openEdit(task)}
             />
@@ -586,8 +680,7 @@ export function TaskBoard() {
             Status as of {stamp}.
           </span>{" "}
           <span className="text-muted">
-            Tell Tammy "done with P-2" or "make B-1 urgent" and the board
-            updates. Finished items show a ticked box and get crossed out.
+            Finished items show a ticked box and get crossed out.
           </span>
         </p>
       </div>
@@ -596,160 +689,25 @@ export function TaskBoard() {
         <Plus className="size-8" strokeWidth={2.5} />
       </button>
 
-      <dialog
-        ref={dialogRef}
-        className="sheet"
-        aria-labelledby={titleId}
+      <ListSheet
+        draft={listDraft}
+        onChange={setListDraft}
+        onSave={saveListDraft}
+        onDelete={deleteListDraft}
+        onClose={() => setListDraft(null)}
+      />
+
+      <TaskSheet
+        draft={draft}
+        titleId={titleId}
+        lists={allLists}
+        speech={speech}
+        onChange={setDraft}
+        onSave={saveDraft}
+        onDelete={deleteDraft}
         onClose={() => setDraft(null)}
-        onClick={(event) => {
-          if (event.target === event.currentTarget) setDraft(null);
-        }}
-      >
-        {draft && (
-          <form
-            className="px-5 pt-4 pb-6"
-            onSubmit={(event) => {
-              event.preventDefault();
-              saveDraft();
-            }}
-          >
-            <div className="mx-auto mb-4 h-1 w-10 rounded-full bg-line" />
-            <div className="flex items-center justify-between gap-3">
-              <h2 id={titleId} className="text-lg font-extrabold tracking-tight">
-                {draft.mode === "create" ? "New task" : "Edit task"}
-              </h2>
-              <button
-                type="button"
-                className="grid size-11 place-items-center rounded-full text-muted"
-                aria-label="Close"
-                onClick={() => setDraft(null)}
-              >
-                <X className="size-5" />
-              </button>
-            </div>
-
-            <fieldset className="mt-4">
-              <legend className="text-xs font-bold tracking-widest text-faint uppercase">List</legend>
-              <div className="mt-2 flex gap-2">
-                {(["business", "personal"] as const).map((list) => (
-                  <button
-                    key={list}
-                    type="button"
-                    aria-pressed={draft.list === list}
-                    className={cx(
-                      "h-11 flex-1 rounded-full text-sm font-bold tracking-widest uppercase",
-                      draft.list === list
-                        ? "bg-accent text-ink"
-                        : "border border-ring text-fg",
-                    )}
-                    onClick={() => setDraft({ ...draft, list })}
-                  >
-                    {list}
-                  </button>
-                ))}
-              </div>
-            </fieldset>
-
-            <label className="mt-5 block text-xs font-bold tracking-widest text-faint uppercase" htmlFor="task-title">
-              Task
-            </label>
-            <div className="relative mt-2">
-              <input
-                id="task-title"
-                value={draft.title}
-                onChange={(event) => setDraft({ ...draft, title: event.target.value })}
-                maxLength={180}
-                required
-                autoFocus
-                placeholder={speech.status === "listening" ? "Listening…" : "What needs doing?"}
-                className={cx(
-                  "w-full rounded-2xl border bg-card py-3 pl-4 text-base text-fg outline-none placeholder:text-faint focus:border-accent",
-                  speech.status === "unsupported" ? "pr-4" : "pr-14",
-                  speech.status === "listening" ? "border-accent" : "border-line",
-                )}
-              />
-              {speech.status !== "unsupported" && (
-                <button
-                  type="button"
-                  className={cx(
-                    "mic absolute top-1/2 right-1.5 grid size-10 -translate-y-1/2 place-items-center rounded-full",
-                    speech.status === "listening" ? "mic-live bg-accent text-ink" : "text-muted",
-                  )}
-                  aria-label={speech.status === "listening" ? "Stop listening" : "Speak the task"}
-                  aria-pressed={speech.status === "listening"}
-                  onClick={startSpeech}
-                >
-                  <Mic className="size-5" strokeWidth={2.25} />
-                </button>
-              )}
-            </div>
-
-            <fieldset className="mt-5">
-              <legend className="text-xs font-bold tracking-widest text-faint uppercase">Priority</legend>
-              <div className="mt-2 grid grid-cols-2 gap-2">
-                {PRIORITIES.map((item) => (
-                  <button
-                    key={item.value}
-                    type="button"
-                    aria-pressed={draft.priority === item.value}
-                    className={cx(
-                      "h-11 rounded-full text-sm font-bold tracking-widest",
-                      draft.priority === item.value
-                        ? "bg-accent text-ink"
-                        : "border border-ring text-fg",
-                    )}
-                    onClick={() => setDraft({ ...draft, priority: item.value })}
-                  >
-                    {item.label}
-                  </button>
-                ))}
-              </div>
-            </fieldset>
-
-            <button
-              type="button"
-              role="switch"
-              aria-checked={draft.urgent}
-              className="mt-5 flex w-full items-center justify-between rounded-2xl border border-line px-4 py-3 text-left"
-              onClick={() => setDraft({ ...draft, urgent: !draft.urgent })}
-            >
-              <span>
-                <span className="block text-sm font-semibold">Urgent</span>
-                <span className="block text-xs text-muted">Jumps ahead of older tasks</span>
-              </span>
-              <span
-                className={cx(
-                  "relative h-7 w-12 shrink-0 rounded-full",
-                  draft.urgent ? "bg-accent" : "bg-ring",
-                )}
-              >
-                <span
-                  className={cx(
-                    "absolute top-0.5 size-6 rounded-full bg-fg",
-                    draft.urgent ? "left-5" : "left-0.5",
-                  )}
-                />
-              </span>
-            </button>
-
-            <button
-              type="submit"
-              className="mt-6 h-12 w-full rounded-full bg-accent text-sm font-extrabold tracking-widest text-ink uppercase"
-            >
-              {draft.mode === "create" ? "Add to board" : "Save changes"}
-            </button>
-            {draft.mode === "edit" && (
-              <button
-                type="button"
-                className="mt-2 h-12 w-full rounded-full border border-ring text-sm font-bold tracking-widest text-fg uppercase"
-                onClick={deleteDraft}
-              >
-                Delete task
-              </button>
-            )}
-          </form>
-        )}
-      </dialog>
+        startSpeech={startSpeech}
+      />
 
       {toast && (
         <p className="toast" role="status">
@@ -757,6 +715,194 @@ export function TaskBoard() {
         </p>
       )}
     </div>
+  );
+}
+
+type SpeechState = ReturnType<typeof useSpeech>;
+
+function TaskSheet({
+  draft,
+  titleId,
+  lists,
+  speech,
+  onChange,
+  onSave,
+  onDelete,
+  onClose,
+  startSpeech,
+}: {
+  draft: Draft | null;
+  titleId: string;
+  lists: TaskList[];
+  speech: SpeechState;
+  onChange: (draft: Draft) => void;
+  onSave: () => void;
+  onDelete: () => void;
+  onClose: () => void;
+  startSpeech: () => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    if (draft && !dialog.open) dialog.showModal();
+    if (!draft && dialog.open) dialog.close();
+  }, [draft]);
+
+  return (
+    <dialog
+      ref={dialogRef}
+      className="sheet"
+      aria-labelledby={titleId}
+      onClose={onClose}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      {draft && (
+        <form
+          className="px-5 pt-4 pb-6"
+          onSubmit={(event) => {
+            event.preventDefault();
+            onSave();
+          }}
+        >
+          <div className="mx-auto mb-4 h-1 w-10 rounded-full bg-line" />
+          <div className="flex items-center justify-between gap-3">
+            <h2 id={titleId} className="text-lg font-extrabold tracking-tight">
+              {draft.mode === "create" ? "New task" : "Edit task"}
+            </h2>
+            <button
+              type="button"
+              className="grid size-11 place-items-center rounded-full text-muted"
+              aria-label="Close"
+              onClick={onClose}
+            >
+              <X className="size-5" />
+            </button>
+          </div>
+
+          <fieldset className="mt-4">
+            <legend className="text-xs font-bold tracking-widest text-faint uppercase">List</legend>
+            <div className="mt-2 flex flex-wrap gap-2">
+              {lists.map((list) => (
+                <button
+                  key={list.id}
+                  type="button"
+                  aria-pressed={draft.list === list.id}
+                  className={cx(
+                    "h-11 min-w-[6rem] flex-1 rounded-full px-3 text-sm font-bold tracking-widest uppercase",
+                    draft.list === list.id ? "bg-accent text-ink" : "border border-ring text-fg",
+                  )}
+                  onClick={() => onChange({ ...draft, list: list.id })}
+                >
+                  {list.name}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+
+          <label className="mt-5 block text-xs font-bold tracking-widest text-faint uppercase" htmlFor="task-title">
+            Task
+          </label>
+          <div className="relative mt-2">
+            <input
+              id="task-title"
+              value={draft.title}
+              onChange={(event) => onChange({ ...draft, title: event.target.value })}
+              maxLength={180}
+              required
+              autoFocus
+              placeholder={speech.status === "listening" ? "Listening…" : "What needs doing?"}
+              className={cx(
+                "w-full rounded-2xl border bg-card py-3 pl-4 text-base text-fg outline-none placeholder:text-faint focus:border-accent",
+                speech.status === "unsupported" ? "pr-4" : "pr-14",
+                speech.status === "listening" ? "border-accent" : "border-line",
+              )}
+            />
+            {speech.status !== "unsupported" && (
+              <button
+                type="button"
+                className={cx(
+                  "mic absolute top-1/2 right-1.5 grid size-10 -translate-y-1/2 place-items-center rounded-full",
+                  speech.status === "listening" ? "mic-live bg-accent text-ink" : "text-muted",
+                )}
+                aria-label={speech.status === "listening" ? "Stop listening" : "Speak the task"}
+                aria-pressed={speech.status === "listening"}
+                onClick={startSpeech}
+              >
+                <Mic className="size-5" strokeWidth={2.25} />
+              </button>
+            )}
+          </div>
+
+          <fieldset className="mt-5">
+            <legend className="text-xs font-bold tracking-widest text-faint uppercase">Priority</legend>
+            <div className="mt-2 grid grid-cols-2 gap-2">
+              {PRIORITIES.map((item) => (
+                <button
+                  key={item.value}
+                  type="button"
+                  aria-pressed={draft.priority === item.value}
+                  className={cx(
+                    "h-11 rounded-full text-sm font-bold tracking-widest",
+                    draft.priority === item.value
+                      ? "bg-accent text-ink"
+                      : "border border-ring text-fg",
+                  )}
+                  onClick={() => onChange({ ...draft, priority: item.value })}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </fieldset>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={draft.urgent}
+            className="mt-5 flex w-full items-center justify-between rounded-2xl border border-line px-4 py-3 text-left"
+            onClick={() => onChange({ ...draft, urgent: !draft.urgent })}
+          >
+            <span>
+              <span className="block text-sm font-semibold">Urgent</span>
+              <span className="block text-xs text-muted">Jumps ahead of every other task</span>
+            </span>
+            <span
+              className={cx(
+                "relative h-7 w-12 shrink-0 rounded-full",
+                draft.urgent ? "bg-accent" : "bg-ring",
+              )}
+            >
+              <span
+                className={cx(
+                  "absolute top-0.5 size-6 rounded-full bg-fg",
+                  draft.urgent ? "left-5" : "left-0.5",
+                )}
+              />
+            </span>
+          </button>
+
+          <button
+            type="submit"
+            className="mt-6 h-12 w-full rounded-full bg-accent text-sm font-extrabold tracking-widest text-ink uppercase"
+          >
+            {draft.mode === "create" ? "Add to list" : "Save changes"}
+          </button>
+          {draft.mode === "edit" && (
+            <button
+              type="button"
+              className="mt-2 h-12 w-full rounded-full border border-ring text-sm font-bold tracking-widest text-fg uppercase"
+              onClick={onDelete}
+            >
+              Delete task
+            </button>
+          )}
+        </form>
+      )}
+    </dialog>
   );
 }
 
@@ -779,7 +925,7 @@ function Stat({
       >
         {value}
       </p>
-      <p className="mt-1.5 text-[0.62rem] font-bold tracking-widest text-muted uppercase">
+      <p className="mt-1.5 truncate text-[0.62rem] font-bold tracking-widest text-muted uppercase">
         {label}
       </p>
     </div>
@@ -787,15 +933,15 @@ function Stat({
 }
 
 function ListTab({
-  list,
+  name,
   count,
   selected,
   onSelect,
 }: {
-  list: ListId;
+  name: string;
   count: number;
   selected: boolean;
-  onSelect: (list: ListId) => void;
+  onSelect: () => void;
 }) {
   return (
     <button
@@ -803,14 +949,14 @@ function ListTab({
       role="tab"
       aria-selected={selected}
       className={cx(
-        // Sized to keep "PERSONAL · 0" on one line in a half-width pill on a
-        // 320px phone, which is the tightest case.
-        "h-12 w-full rounded-full px-2 text-[0.8rem] font-extrabold tracking-wide whitespace-nowrap uppercase",
+        // Each tab is as wide as its label needs, sharing the row evenly, and
+        // the row scrolls sideways once there are more lists than fit.
+        "h-12 flex-1 rounded-full px-3 text-[0.8rem] font-extrabold tracking-wide whitespace-nowrap uppercase",
         selected ? "bg-accent text-ink" : "border border-ring text-fg",
       )}
-      onClick={() => onSelect(list)}
+      onClick={onSelect}
     >
-      {list} · {count}
+      {name} · {count}
     </button>
   );
 }
@@ -818,11 +964,13 @@ function ListTab({
 function TaskCard({
   task,
   index,
+  code,
   onToggle,
   onEdit,
 }: {
   task: Task;
   index: number;
+  code: string;
   onToggle: () => void;
   onEdit: () => void;
 }) {
@@ -866,7 +1014,7 @@ function TaskCard({
           <p className="mt-1 flex flex-wrap items-center gap-x-1.5 text-[0.68rem] font-semibold tracking-wider text-faint uppercase">
             <span className="text-accent">{number}</span>
             <span aria-hidden="true">·</span>
-            <span>{taskCode(task)}</span>
+            <span>{code}</span>
             <span aria-hidden="true">·</span>
             <span>{priorityLabel(task.priority)}</span>
             {task.urgent && !task.done && (

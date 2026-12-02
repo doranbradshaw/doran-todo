@@ -79,6 +79,34 @@
   --color-ring: #2c3a4e;
 }
 
+/* TURQUOISE — deep teal-black surfaces with a bright turquoise accent. */
+[data-theme="turquoise"] {
+  --color-bg: #030b0d;
+  --color-fg: #effcfc;
+  --color-muted: #9fc9cb;
+  --color-faint: #7ea9ab;
+  --color-accent: #19f5e1;
+  --color-ink: #021012;
+  --color-card: #0a171a;
+  --color-chip: #102226;
+  --color-line: #1b3136;
+  --color-ring: #2b4a50;
+}
+
+/* NEON PINK — near-black plum surfaces with a hi-vis neon pink accent. */
+[data-theme="pink"] {
+  --color-bg: #0b0309;
+  --color-fg: #fff3fa;
+  --color-muted: #d4a6c4;
+  --color-faint: #b58aa6;
+  --color-accent: #ff2ec4;
+  --color-ink: #14010e;
+  --color-card: #170812;
+  --color-chip: #210d1b;
+  --color-line: #3a1830;
+  --color-ring: #5a2a4c;
+}
+
 @layer base {
   html {
     color-scheme: dark;
